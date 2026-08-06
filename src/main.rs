@@ -413,10 +413,9 @@ impl App {
             ui.label("Hotkey");
             ui.add(egui::TextEdit::singleline(&mut self.cfg.hotkey).desired_width(90.0))
                 .on_hover_text("For example: F9, or Ctrl+Shift+R");
-            match self.hotkey_problem {
-                Some(problem) => ui.colored_label(ui.visuals().error_fg_color, problem),
-                None => ui.weak("start / stop, works while minimised"),
-            };
+            if let Some(problem) = self.hotkey_problem {
+                ui.colored_label(ui.visuals().error_fg_color, problem);
+            }
         });
     }
 
