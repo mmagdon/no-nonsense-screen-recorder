@@ -1,0 +1,9 @@
+# Normalise to LF in the repository so a contributor with autocrlf set the other
+# way does not turn every file into a whole-file diff.
+* text=auto eol=lf
+
+*.ico binary
+*.png binary
+
+# Generated, and noise in a pull request diff.
+Cargo.lock linguist-generated=true
