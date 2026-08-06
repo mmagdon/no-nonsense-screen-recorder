@@ -8,42 +8,28 @@ A screen recorder for Windows that records your screen to a file. That is it.
 Some of the most common advice on Reddit or the rest of the internet for the
 best way to record your screen on a Windows machine in 2026 is "just use OBS".
 But OBS is primarily a livestreaming tool that happens to be able to record.
-I mostly made this out of frustration that a simpler tool didn't exist.
+I mostly made this out of frustration that a simpler tool didn't exist. Also
+I wanted to learn Rust lol
 
 ![The NNSR window](docs/screenshot.png)
 
 ## Download
 
-[**Grab `nnsr.exe` from the latest release.**][latest] One file. Nothing to
-install. Put it wherever you like and double-click it.
+[**Grab `nnsr.exe` from the latest release.**][latest] 
 
 [latest]: https://github.com/mmagdon/no-nonsense-screen-recorder/releases/latest
 
-The binary is not code-signed, so the first run gets you **"Windows protected
-your PC"** from SmartScreen. Click *More info*, then *Run anyway*. Signing
-certificates cost a few hundred pounds a year and I am not paying that for a
-free tool. If you would rather not take my word for it, every release is built
-by GitHub Actions and carries a [build attestation][attest] tying the exe to
-the exact commit it came from, plus a `.sha256` file to check the download
-against:
-
-```bash
-gh attestation verify nnsr.exe --repo mmagdon/no-nonsense-screen-recorder
-```
-
-[attest]: https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations
-
-Or build it yourself. See below.
+No plans at this time to buy a codesigning cert for something free, so the first run
+gets you **"Windows protected your PC"** from SmartScreen. Click *More info*, then
+*Run anyway*. 
 
 ## What it does
 
 - Records a **display**, a single **window**, or a **dragged rectangle**
 - **System audio** and **microphone**, switchable independently
 - H.264 or HEVC into MP4, choose your bitrate
-- A **global hotkey** that works while the window is minimised
+- A **global hotkey** that works while the window is minimized
 - Remembers your settings in a JSON file in appdata
-
-No scenes. No plugins. No account. No telemetry. No installer.
 
 ## Building
 
@@ -68,19 +54,13 @@ asks Windows which ones it has rather than assuming:
 | Capture border on/off | Windows 11 |
 | Frame rate ceiling | Windows 11 24H2 |
 
-Where a knob is missing, NNSR falls back to whatever Windows does by default
-and greys out that checkbox. Recording still works, and you never get a control
-that accepts a click and quietly does nothing. Losing the frame rate ceiling
-costs some CPU, not correctness: the surplus frames get dropped either way.
+if it can't do a feature, NNSR falls back to whatever Windows does by default
+and greys out that checkbox. Recording should still work. 
 
-I develop on Windows 11 and tested once on a random Windows 10 machine. That is
-the extent of my non-W11 testing, so the table above is what the API documents
-rather than what I have personally sat in front of.
+I develop and aim for Windows 11 but I did test this once on a random Windows 10 machine. That is
+the extent of my non-W11 testing.
 
 ## Settings
-
-Everything lives on the one screen, so this is a reference rather than
-something you need to read first.
 
 | Setting | Notes |
 | --- | --- |
@@ -102,7 +82,7 @@ Settings are stored at `%APPDATA%\NNSR\config.json`.
 - **No downscaling.** Recording always happens at the source's own resolution.
   The encoder can crop but not scale, and a "50%" setting that silently
   recorded the top-left quarter of your screen would be worse than no setting
-  at all. Use the bitrate slider to control file size. I may add this at some point.
+  at all. Use the bitrate slider to control file size. I may work on this at some point.
 - **Region select covers the primary display only.** I was not happy with the
   buggy behaviour and glitching I saw on other displays. Will circle back if I
   or anyone else ends up wanting it.
@@ -151,9 +131,9 @@ are run locally before a commit rather than by a robot.
 
 ## How this was built
 
-I lean on AI-assisted workflows, and did so throughout this project. Read the
-code before you trust it, same as you would with anything else you downloaded
-from a stranger on the internet.
+I have a "hybrid" AI coding workflow that I have been using for all projects. I read all lines of code
+and am comfortable with the Rust that was generated but with this being a free tool, use at your
+own risk. Feel free to scrutinize my source code if you want to help me learn :)
 
 ## License
 
