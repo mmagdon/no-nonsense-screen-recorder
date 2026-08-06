@@ -17,7 +17,7 @@ use windows_capture::encoder::{
     VideoSettingsSubType,
 };
 use windows_capture::frame::Frame;
-use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
@@ -46,6 +46,27 @@ pub enum Source {
     /// display and cropping, which is the only option available: the Graphics
     /// Capture API has no notion of a sub-rectangle.
     Region(Monitor, Region),
+}
+
+/// Whether this build of Windows honours the two capture checkboxes.
+///
+/// Both are properties on `GraphicsCaptureSession` that arrived in later
+/// Windows releases. The UI greys out whichever is missing, which is the only
+/// reason this is a struct rather than two calls at the point of use: probing
+/// is a COM metadata lookup, and the answer cannot change while the app runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Supported {
+    pub cursor: bool,
+    pub border: bool,
+}
+
+impl Supported {
+    pub fn probe() -> Self {
+        Self {
+            cursor: GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false),
+            border: GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false),
+        }
+    }
 }
 
 // -- capture handler ---------------------------------------------------------
@@ -384,25 +405,41 @@ fn spawn<T>(item: T, job: Job, cfg: &Config) -> Result<CaptureControl<Handler, S
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
 {
-    let settings = Settings::new(
-        item,
-        if cfg.cursor {
-            CursorCaptureSettings::WithCursor
-        } else {
-            CursorCaptureSettings::WithoutCursor
-        },
-        if cfg.border {
-            DrawBorderSettings::WithBorder
-        } else {
-            DrawBorderSettings::WithoutBorder
-        },
-        SecondaryWindowSettings::Default,
-        // A frame rate *ceiling*: it stops a 165 Hz display flooding a 30 fps
-        // recording. There is no matching floor, which is why `Handler::encode`
-        // paces the output against the clock instead.
+    // Cursor, border, and update interval are optional properties on
+    // `GraphicsCaptureSession`, each gated on a different Windows build.
+    // windows-capture probes for them and *refuses to start* rather than
+    // ignoring a value the OS cannot honour, so ask first and fall back to
+    // `Default` where the property is missing. A border we cannot hide beats no
+    // recording at all.
+    let supported = Supported::probe();
+    let cursor = match (supported.cursor, cfg.cursor) {
+        (false, _) => CursorCaptureSettings::Default,
+        (true, true) => CursorCaptureSettings::WithCursor,
+        (true, false) => CursorCaptureSettings::WithoutCursor,
+    };
+    let border = match (supported.border, cfg.border) {
+        (false, _) => DrawBorderSettings::Default,
+        (true, true) => DrawBorderSettings::WithBorder,
+        (true, false) => DrawBorderSettings::WithoutBorder,
+    };
+    // A frame rate *ceiling*: it stops a 165 Hz display flooding a 30 fps
+    // recording. There is no matching floor, which is why `Handler::encode`
+    // paces the output against the clock instead. Losing the ceiling on an older
+    // build costs CPU, not correctness: `encode` drops the surplus frames anyway.
+    let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
         MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(
             1.0 / f64::from(cfg.fps.max(1)),
-        )),
+        ))
+    } else {
+        MinimumUpdateIntervalSettings::Default
+    };
+
+    let settings = Settings::new(
+        item,
+        cursor,
+        border,
+        SecondaryWindowSettings::Default,
+        interval,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         job,

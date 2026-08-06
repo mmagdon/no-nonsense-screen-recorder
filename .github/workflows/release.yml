@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write # create the release and upload the .exe
+      id-token: write # sign the provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.95"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --release
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/release/nnsr.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  nnsr.exe" | Out-File -Encoding ascii nnsr.exe.sha256
+          Write-Output "SHA256: $hash"
+
+      # The binary is unsigned, so this is the only way to tie it back to the
+      # commit it was built from.
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: target/release/nnsr.exe
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            target/release/nnsr.exe
+            nnsr.exe.sha256
+          generate_release_notes: true
