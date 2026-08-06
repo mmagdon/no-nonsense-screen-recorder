@@ -3,7 +3,13 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Publishing an existing tag by hand. A release workflow has no meaning
+  # without a tag to attach to, so dispatch has to be told which one.
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to publish, e.g. v1.1.0"
+        required: true
 
 permissions:
   contents: read
@@ -16,7 +22,11 @@ jobs:
       id-token: write # sign the provenance attestation
       attestations: write
     steps:
+      # `inputs.tag` is empty on a tag push, so this falls through to the ref
+      # that triggered the run.
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@v1
         with:
@@ -41,6 +51,7 @@ jobs:
 
       - uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: |
             target/release/nnsr.exe
             nnsr.exe.sha256
