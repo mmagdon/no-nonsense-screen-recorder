@@ -1,4 +1,4 @@
-# NNSR — No Nonsense Screen Recorder
+# NNSR - No Nonsense Screen Recorder
 
 A screen recorder for Windows that records your screen to a file. That is it.
 
