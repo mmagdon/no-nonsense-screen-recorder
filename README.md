@@ -1,6 +1,5 @@
 # NNSR - No Nonsense Screen Recorder
 
-[![CI](https://github.com/mmagdon/no-nonsense-screen-recorder/actions/workflows/ci.yml/badge.svg)](https://github.com/mmagdon/no-nonsense-screen-recorder/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/mmagdon/no-nonsense-screen-recorder)](https://github.com/mmagdon/no-nonsense-screen-recorder/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -146,8 +145,9 @@ They check that the MP4 is finalised with a `moov` atom, that an audio track
 really made it into the container, and that a cropped region comes out the
 right way up.
 
-CI runs the fast tests, `clippy` at `pedantic`, `rustfmt`, and `cargo deny` on
-every push, pinned to the minimum supported Rust version.
+There is no CI. `clippy` runs at `pedantic` with `unwrap`, `expect` and `panic`
+denied outside tests, and `cargo deny` covers advisories and licences, but both
+are run locally before a commit rather than by a robot.
 
 ## How this was built
 
