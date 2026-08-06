@@ -212,18 +212,10 @@ impl App {
     }
 
     fn run_picker(&mut self, ctx: &egui::Context) {
-        if self.picker.is_none() {
-            return;
-        }
-        let Some(size) = primary_size() else {
-            self.picker = None;
-            self.status = Some(Status::Problem("No primary display found.".to_owned()));
-            return;
-        };
         let Some(picker) = self.picker.as_mut() else {
             return;
         };
-        match picker.show(ctx, size) {
+        match picker.show(ctx) {
             Pick::Picking => {}
             Pick::Cancelled => self.picker = None,
             Pick::Chosen(region) => {
@@ -231,6 +223,12 @@ impl App {
                 self.cfg.source = SourceKind::Region;
                 self.picker = None;
             }
+        }
+        // egui only repaints on input, and the frame that notices the overlay
+        // is gone is the one that closes its window. Ask for it explicitly, or
+        // a fullscreen always-on-top window lingers over a stationary desktop.
+        if self.picker.is_none() {
+            ctx.request_repaint();
         }
     }
 
@@ -361,7 +359,16 @@ impl App {
                     .on_hover_text("Drag a rectangle on your primary display")
                     .clicked()
                 {
-                    self.picker = Some(Picker::default());
+                    // Screenshot first: it is the overlay's backdrop, since a
+                    // see-through window is not something the glow backend can
+                    // deliver on Windows. See region.rs.
+                    let shot = Monitor::primary()
+                        .map_err(|e| format!("No primary display: {e}"))
+                        .and_then(capture::screenshot);
+                    match shot {
+                        Ok(shot) => self.picker = Some(Picker::new(shot)),
+                        Err(problem) => self.status = Some(Status::Problem(problem)),
+                    }
                 }
                 let region = self.cfg.region;
                 if region.is_empty() {
@@ -528,13 +535,6 @@ impl App {
             }
         }
     }
-}
-
-/// Size of the primary display in pixels, which the region overlay maps its
-/// pointer coordinates onto.
-fn primary_size() -> Option<(u32, u32)> {
-    let m = Monitor::primary().ok()?;
-    Some((m.width().ok()?, m.height().ok()?))
 }
 
 // -- small egui helpers ------------------------------------------------------

@@ -4,18 +4,35 @@
 //! returns is in that display's own pixels. That keeps the numbers directly
 //! usable as crop coordinates and sidesteps virtual-desktop geometry, which the
 //! capture crate exposes no monitor positions for.
+//!
+//! The backdrop is a frozen screenshot rather than a transparent window: the
+//! glow backend cannot do per-pixel window transparency on Windows
+//! (emilk/egui#4451), and the fullscreen + transparent + always-on-top viewport
+//! combination hangs the app outright (emilk/egui#4091). A screenshot needs
+//! neither, and it is what the Snipping Tool does too.
 
 use eframe::egui;
 
+use crate::capture::Screenshot;
 use crate::config::Region;
 
 /// Ignore accidental clicks: anything smaller than this is a misclick, not a
 /// selection, and a 1-pixel recording helps nobody.
 const MIN_SIDE: u32 = 16;
 
-#[derive(Debug, Default)]
 pub struct Picker {
     anchor: Option<egui::Pos2>,
+    shot: Screenshot,
+    texture: Option<egui::TextureHandle>,
+}
+
+impl std::fmt::Debug for Picker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Picker")
+            .field("anchor", &self.anchor)
+            .field("shot", &self.shot)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -26,9 +43,23 @@ pub enum Pick {
 }
 
 impl Picker {
+    pub fn new(mut shot: Screenshot) -> Self {
+        // The texture upload wants RGBA. Desktop frames should be opaque, but
+        // force the alpha rather than trusting the compositor about it.
+        for px in shot.bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        Self {
+            anchor: None,
+            shot,
+            texture: None,
+        }
+    }
+
     /// Draws the overlay and reports progress. Call every frame while a pick is
     /// in flight; stop calling it once anything but `Picking` comes back.
-    pub fn show(&mut self, ctx: &egui::Context, monitor: (u32, u32)) -> Pick {
+    pub fn show(&mut self, ctx: &egui::Context) -> Pick {
         let mut outcome = Pick::Picking;
 
         ctx.show_viewport_immediate(
@@ -38,18 +69,17 @@ impl Picker {
                 .with_position([0.0, 0.0])
                 .with_fullscreen(true)
                 .with_decorations(false)
-                .with_transparent(true)
                 .with_taskbar(false)
                 .with_always_on_top(),
             |ctx, _class| {
-                outcome = self.paint(ctx, monitor);
+                outcome = self.paint(ctx);
             },
         );
 
         outcome
     }
 
-    fn paint(&mut self, ctx: &egui::Context, monitor: (u32, u32)) -> Pick {
+    fn paint(&mut self, ctx: &egui::Context) -> Pick {
         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
 
         let (screen, escape, pressed, released, cursor) = ctx.input(|i| {
@@ -69,10 +99,21 @@ impl Picker {
             self.anchor = cursor;
         }
 
+        let texture = self.texture.get_or_insert_with(|| {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [self.shot.width as usize, self.shot.height as usize],
+                &self.shot.bgra,
+            );
+            ctx.load_texture("nnsr-region-shot", image, egui::TextureOptions::LINEAR)
+        });
+        let full_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Background,
             egui::Id::new("nnsr-region-paint"),
         ));
+        // The frozen desktop, dimmed all over...
+        painter.image(texture.id(), screen, full_uv, egui::Color32::WHITE);
         painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(120));
 
         let Some((anchor, now)) = self.anchor.zip(cursor) else {
@@ -87,9 +128,14 @@ impl Picker {
         };
         let selection = egui::Rect::from_two_pos(anchor, now);
 
-        // Punch the selection back out of the dimming so the user sees the
-        // actual pixels they are about to record, not a shaded approximation.
-        painter.rect_filled(selection, 0.0, egui::Color32::TRANSPARENT);
+        // ...except the selection, redrawn undimmed so the user sees the actual
+        // pixels they are about to record, not a shaded approximation.
+        painter.image(
+            texture.id(),
+            selection,
+            uv_of(selection, screen),
+            egui::Color32::WHITE,
+        );
         painter.rect_stroke(
             selection,
             0.0,
@@ -97,7 +143,7 @@ impl Picker {
             egui::StrokeKind::Outside,
         );
 
-        let region = to_pixels(selection, screen, monitor);
+        let region = to_pixels(selection, screen, (self.shot.width, self.shot.height));
         painter.text(
             selection.center_bottom() + egui::vec2(0.0, 16.0),
             egui::Align2::CENTER_CENTER,
@@ -114,6 +160,21 @@ impl Picker {
         }
         Pick::Picking
     }
+}
+
+/// Where `selection` sits within `screen`, as 0..=1 texture coordinates.
+fn uv_of(selection: egui::Rect, screen: egui::Rect) -> egui::Rect {
+    let size = screen.size().max(egui::vec2(1.0, 1.0));
+    egui::Rect::from_min_max(
+        egui::pos2(
+            (selection.left() - screen.left()) / size.x,
+            (selection.top() - screen.top()) / size.y,
+        ),
+        egui::pos2(
+            (selection.right() - screen.left()) / size.x,
+            (selection.bottom() - screen.top()) / size.y,
+        ),
+    )
 }
 
 /// Map a rectangle in overlay points onto physical pixels of the display.
@@ -170,5 +231,25 @@ mod tests {
         let picked = to_pixels(rect(-500.0, -500.0, 5000.0, 5000.0), screen, (1920, 1080));
         assert_eq!((picked.x, picked.y), (0, 0));
         assert_eq!((picked.w, picked.h), (1920, 1080));
+    }
+
+    #[test]
+    fn selection_maps_onto_texture_coordinates() {
+        // The middle half of the screen is the middle half of the texture.
+        let screen = rect(0.0, 0.0, 1000.0, 500.0);
+        let uv = uv_of(rect(250.0, 125.0, 750.0, 375.0), screen);
+        assert_eq!(uv, rect(0.25, 0.25, 0.75, 0.75));
+    }
+
+    #[test]
+    fn bgra_swizzle_forces_opaque_alpha() {
+        let shot = Screenshot {
+            bgra: vec![10, 20, 30, 0, 40, 50, 60, 128],
+            width: 2,
+            height: 1,
+        };
+        let picker = Picker::new(shot);
+        // B and R swapped, alpha pinned to 255.
+        assert_eq!(picker.shot.bgra, vec![30, 20, 10, 255, 60, 50, 40, 255]);
     }
 }

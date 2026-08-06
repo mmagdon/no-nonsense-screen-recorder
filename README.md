@@ -11,7 +11,7 @@ But OBS is primarily a livestreaming tool that happens to be able to record.
 I mostly made this out of frustration that a simpler tool didn't exist. Also
 I wanted to learn Rust lol
 
-![The NNSR window](docs/screenshot.png)
+![The NNSR window](assets/screenshot.png)
 
 ## Download
 
@@ -126,8 +126,7 @@ really made it into the container, and that a cropped region comes out the
 right way up.
 
 There is no CI. `clippy` runs at `pedantic` with `unwrap`, `expect` and `panic`
-denied outside tests, and `cargo deny` covers advisories and licences, but both
-are run locally before a commit rather than by a robot.
+denied outside tests, run locally before a commit rather than by a robot.
 
 ## How this was built
 
