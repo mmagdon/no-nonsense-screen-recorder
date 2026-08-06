@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use capture::{Recorder, Source};
+use capture::{Recorder, Source, Supported};
 use config::{Codec, Config, FPS_CHOICES, SourceKind};
 use eframe::egui;
 use global_hotkey::hotkey::HotKey;
@@ -128,6 +128,7 @@ struct App {
     hotkey: Option<Hotkey>,
     hotkey_problem: Option<&'static str>,
     picker: Option<Picker>,
+    supported: Supported,
 }
 
 impl App {
@@ -143,6 +144,7 @@ impl App {
             hotkey: Hotkey::new(&cc.egui_ctx),
             hotkey_problem: None,
             picker: None,
+            supported: Supported::probe(),
         };
         app.refresh_monitors();
         app.refresh_windows();
@@ -407,8 +409,18 @@ impl App {
 
     fn options_section(&mut self, ui: &mut egui::Ui) {
         section(ui, "Options");
-        ui.checkbox(&mut self.cfg.cursor, "Capture mouse cursor");
-        ui.checkbox(&mut self.cfg.border, "Show capture border while recording");
+        toggle(
+            ui,
+            &mut self.cfg.cursor,
+            "Capture mouse cursor",
+            self.supported.cursor,
+        );
+        toggle(
+            ui,
+            &mut self.cfg.border,
+            "Show capture border while recording",
+            self.supported.border,
+        );
         ui.horizontal(|ui| {
             ui.label("Hotkey");
             ui.add(egui::TextEdit::singleline(&mut self.cfg.hotkey).desired_width(90.0))
@@ -547,6 +559,18 @@ fn section(ui: &mut egui::Ui, title: &str) {
     );
     ui.add_space(2.0);
     ui.separator();
+}
+
+/// A checkbox that greys itself out when this build of Windows has no way to
+/// honour it. Recording still works; the toggle just cannot do anything, and a
+/// control that silently ignores a click is worse than one that admits it.
+fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, supported: bool) {
+    if supported {
+        ui.checkbox(value, label);
+    } else {
+        ui.add_enabled(false, egui::Checkbox::new(value, label))
+            .on_disabled_hover_text("Your version of Windows does not support this");
+    }
 }
 
 fn grid(ui: &mut egui::Ui, id: &str, contents: impl FnOnce(&mut egui::Ui)) {
