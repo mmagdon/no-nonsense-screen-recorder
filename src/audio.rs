@@ -227,7 +227,14 @@ fn open(kind: Kind) -> Result<Stream, String> {
     // Float samples make summing two sources trivial. `autoconvert` lets the
     // audio engine resample a 44.1 kHz microphone for us, which is why there is
     // no sample-rate conversion anywhere in this file.
-    let format = WaveFormat::new(32, 32, &SampleType::Float, SAMPLE_RATE as usize, 2, None);
+    let format = WaveFormat::new(
+        32,
+        32,
+        &SampleType::Float,
+        SAMPLE_RATE as usize,
+        CHANNELS as usize,
+        None,
+    );
     let (_, min_period) = client.get_device_period().map_err(|e| e.to_string())?;
     let mode = StreamMode::EventsShared {
         autoconvert: true,
