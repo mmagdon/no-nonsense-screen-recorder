@@ -1,0 +1,54 @@
+[package]
+name = "nnsr"
+version = "0.1.0"
+edition = "2024"
+description = "No Nonsense Screen Recorder"
+license = "MIT"
+
+[dependencies]
+# glow, not the default wgpu: this is a form, not a game. Drops ash/naga/wgpu entirely.
+eframe = { version = "=0.36.0", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+] }
+global-hotkey = "=0.8.0"
+rfd = "=0.17.2"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+wasapi = "=0.23.0"
+windows-capture = "=2.0.0"
+# Already in the tree via eframe; used for GetLocalTime.
+windows = { version = "=0.62.2", features = ["Win32_System_SystemInformation"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+
+[lints.rust]
+missing_debug_implementations = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# A panic in the capture thread loses the user's recording; there must be no
+# panic path outside tests. Test exemptions live in clippy.toml.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unimplemented = "deny"
+todo = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+exit = "deny"
+mem_forget = "deny"
+allow_attributes = "deny"
+# Bitrate/dimension math is all small positive integers; the casts are checked by construction.
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
