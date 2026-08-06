@@ -261,6 +261,115 @@ fn build_encoder(job: &Job, frame_w: u32, frame_h: u32) -> Result<VideoEncoder, 
         .map_err(|e| format!("Could not start the encoder: {e}"))
 }
 
+// -- screenshot --------------------------------------------------------------
+
+/// One frame of a monitor: tightly packed BGRA rows, top-down.
+pub struct Screenshot {
+    pub bgra: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl std::fmt::Debug for Screenshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Screenshot")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Grabs the first frame, hands it back through the channel, and stops.
+struct ShotHandler {
+    tx: std::sync::mpsc::Sender<Result<Screenshot, String>>,
+}
+
+impl GraphicsCaptureApiHandler for ShotHandler {
+    type Flags = std::sync::mpsc::Sender<Result<Screenshot, String>>;
+    type Error = String;
+
+    fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        Ok(Self { tx: ctx.flags })
+    }
+
+    fn on_frame_arrived(
+        &mut self,
+        frame: &mut Frame,
+        control: InternalCaptureControl,
+    ) -> Result<(), Self::Error> {
+        let _ = self.tx.send(copy_frame(frame));
+        control.stop();
+        Ok(())
+    }
+
+    fn on_closed(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// Copy the frame out row by row, dropping the texture's row padding.
+fn copy_frame(frame: &mut Frame) -> Result<Screenshot, String> {
+    let mut buffer = frame
+        .buffer()
+        .map_err(|e| format!("Could not read the frame: {e}"))?;
+    let (width, height) = (buffer.width(), buffer.height());
+    let pitch = buffer.row_pitch() as usize;
+    let row_bytes = width as usize * 4;
+    let raw = buffer.as_raw_buffer();
+
+    let mut bgra = Vec::with_capacity(row_bytes * height as usize);
+    for row in 0..height as usize {
+        let start = row * pitch;
+        let Some(bytes) = raw.get(start..start + row_bytes) else {
+            return Err("Frame buffer was shorter than its own dimensions.".to_owned());
+        };
+        bgra.extend_from_slice(bytes);
+    }
+    Ok(Screenshot {
+        bgra,
+        width,
+        height,
+    })
+}
+
+/// A single still of `monitor`, for the region picker's backdrop. Blocks for
+/// one frame, typically well under a tenth of a second.
+pub fn screenshot(monitor: Monitor) -> Result<Screenshot, String> {
+    let supported = Supported::probe();
+    let cursor = if supported.cursor {
+        CursorCaptureSettings::WithoutCursor
+    } else {
+        CursorCaptureSettings::Default
+    };
+    let border = if supported.border {
+        DrawBorderSettings::WithoutBorder
+    } else {
+        DrawBorderSettings::Default
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let settings = Settings::new(
+        monitor,
+        cursor,
+        border,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Default,
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        tx,
+    );
+    let control = ShotHandler::start_free_threaded(settings)
+        .map_err(|e| format!("Could not capture the display: {e}"))?;
+
+    // The display always has at least one frame to give; a long silence means
+    // capture is broken, not busy.
+    let shot = rx
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| "The display produced no frame.".to_owned())?;
+    let _ = control.stop();
+    shot
+}
+
 // -- recorder ----------------------------------------------------------------
 
 pub struct Recorder {
@@ -496,6 +605,19 @@ mod tests {
             "no moov atom: the file was never finalised ({} bytes)",
             bytes.len()
         );
+    }
+
+    #[test]
+    #[ignore = "captures one real frame of the primary display"]
+    fn screenshots_the_primary_display() {
+        let monitor = Monitor::primary().expect("a primary monitor");
+        let (w, h) = (
+            monitor.width().expect("width"),
+            monitor.height().expect("height"),
+        );
+        let shot = screenshot(monitor).expect("screenshot succeeds");
+        assert_eq!((shot.width, shot.height), (w, h));
+        assert_eq!(shot.bgra.len(), w as usize * h as usize * 4);
     }
 
     #[test]
