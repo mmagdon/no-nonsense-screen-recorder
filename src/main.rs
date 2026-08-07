@@ -8,9 +8,10 @@ mod region;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::{Duration, Instant};
 
-use capture::{Recorder, Source, Supported};
+use capture::{Recorder, Screenshot, Source, Supported};
 use config::{Codec, Config, FPS_CHOICES, SourceKind};
 use eframe::egui;
 use global_hotkey::hotkey::HotKey;
@@ -21,6 +22,10 @@ use windows_capture::{monitor::Monitor, window::Window};
 /// Sized to fit every control at 100% scaling, so the scroll area inside never
 /// actually scrolls unless the user runs a larger system font.
 const WINDOW_SIZE: [f32; 2] = [440.0, 700.0];
+
+/// How long to wait for Windows to report the root window out of fullscreen
+/// before painting the form anyway. The transition normally takes one frame.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -128,12 +133,30 @@ struct App {
     hotkey: Option<Hotkey>,
     hotkey_problem: Option<&'static str>,
     picker: Option<Picker>,
+    /// Set while the root window is coming back from fullscreen, so the form is
+    /// not painted at picker size for a frame. `Instant` rather than a flag:
+    /// waiting forever on a window state that never arrives would be the very
+    /// freeze this replaced.
+    picker_restoring: Option<Instant>,
+    primary_monitor: usize,
+    /// The display screenshot being taken off the UI thread, so the message
+    /// loop stays responsive while Windows starts and stops the capture session.
+    shot: Option<mpsc::Receiver<Result<Screenshot, String>>>,
     supported: Supported,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         style(&cc.egui_ctx);
+        let primary_monitor = cc
+            .winit_window()
+            .and_then(|window| {
+                let primary = window.primary_monitor()?;
+                window
+                    .available_monitors()
+                    .position(|monitor| monitor == primary)
+            })
+            .unwrap_or(0);
         let mut app = Self {
             cfg: Config::load(),
             monitors: Vec::new(),
@@ -144,6 +167,9 @@ impl App {
             hotkey: Hotkey::new(&cc.egui_ctx),
             hotkey_problem: None,
             picker: None,
+            picker_restoring: None,
+            primary_monitor,
+            shot: None,
             supported: Supported::probe(),
         };
         app.refresh_monitors();
@@ -186,6 +212,12 @@ impl App {
         self.recorder.is_some()
     }
 
+    /// Region setup is in flight. Every route that can start recording uses
+    /// this guard so a hotkey cannot race the screenshot or picker.
+    fn busy(&self) -> bool {
+        self.shot.is_some() || self.picker.is_some() || self.picker_restoring.is_some()
+    }
+
     /// Which target the current settings point at, or why they do not point at
     /// anything usable.
     fn source(&self) -> Result<Source, String> {
@@ -211,11 +243,27 @@ impl App {
         }
     }
 
-    fn run_picker(&mut self, ctx: &egui::Context) {
+    /// Paints the root viewport exclusively while it is acting as the picker.
+    /// Returns whether the normal form must be skipped for this pass, including
+    /// the pass that restores the window after a choice or cancellation.
+    fn run_picker(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(since) = self.picker_restoring {
+            let restored = ctx.input(|i| i.viewport().fullscreen == Some(false));
+            if restored || since.elapsed() > RESTORE_TIMEOUT {
+                self.picker_restoring = None;
+                return false;
+            }
+            // Do not expose clickable form controls during the short native
+            // fullscreen transition; the first click after dismissal must not
+            // be swallowed by Windows restoring the window.
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return true;
+        }
+
         let Some(picker) = self.picker.as_mut() else {
-            return;
+            return false;
         };
-        match picker.show(ctx) {
+        match picker.show(ctx, self.primary_monitor) {
             Pick::Picking => {}
             Pick::Cancelled => self.picker = None,
             Pick::Chosen(region) => {
@@ -224,20 +272,47 @@ impl App {
                 self.picker = None;
             }
         }
-        // egui only repaints on input, and the frame that notices the overlay
-        // is gone is the one that closes its window. Ask for it explicitly, or
-        // a fullscreen always-on-top window lingers over a stationary desktop.
+        // The root restores itself before returning. Schedule the normal form
+        // only after the fullscreen picker pass is over.
         if self.picker.is_none() {
+            self.picker_restoring = Some(Instant::now());
             ctx.request_repaint();
         }
+        true
     }
 
     fn start(&mut self) {
         // Persist now, so settings survive a crash during the recording itself.
         let _ = self.cfg.save();
         self.status = None;
-        match self.source().and_then(|s| Recorder::start(&self.cfg, s)) {
-            Ok(rec) => self.recorder = Some(rec),
+        match self
+            .source()
+            .and_then(|source| Recorder::start(&self.cfg, source))
+        {
+            Ok(recorder) => self.recorder = Some(recorder),
+            Err(problem) => self.status = Some(Status::Problem(problem)),
+        }
+    }
+
+    /// Picks up the screenshot once its worker finishes and keeps repainting in
+    /// the meantime (egui otherwise sleeps until the next input event).
+    fn poll_screenshot(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.shot else { return };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            // A worker that dies without sending must not leave the UI busy
+            // forever.
+            Err(TryRecvError::Disconnected) => {
+                Err("The screenshot task stopped unexpectedly.".to_owned())
+            }
+        };
+        self.shot = None;
+        match outcome {
+            Ok(shot) => self.picker = Some(Picker::new(shot)),
             Err(problem) => self.status = Some(Status::Problem(problem)),
         }
     }
@@ -270,7 +345,7 @@ impl eframe::App for App {
             .hotkey
             .as_mut()
             .and_then(|h| h.sync(&self.cfg.hotkey.clone()));
-        if self.hotkey.as_ref().is_some_and(Hotkey::take_press) {
+        if self.hotkey.as_ref().is_some_and(Hotkey::take_press) && !self.busy() {
             if self.is_recording() {
                 self.stop();
             } else {
@@ -281,7 +356,10 @@ impl eframe::App for App {
             // Keep the elapsed time and file size ticking without spinning.
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
-        self.run_picker(ui.ctx());
+        self.poll_screenshot(ui.ctx());
+        if self.run_picker(ui.ctx()) {
+            return;
+        }
 
         // Bottom panel first so it reserves its space; the settings then get
         // whatever is left rather than sliding underneath the button.
@@ -300,10 +378,10 @@ impl eframe::App for App {
                 // larger system font or DPI settings degrade to scrolling rather
                 // than silently clipping the last control.
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    // Settings are locked while recording: none of them can take
-                    // effect until the next take, so offering them would lie.
-                    let live = self.is_recording();
-                    ui.add_enabled_ui(!live, |ui| {
+                    // Settings are locked while recording or choosing a region:
+                    // none of them can safely take effect in either phase.
+                    let locked = self.is_recording() || self.busy();
+                    ui.add_enabled_ui(!locked, |ui| {
                         self.source_section(ui);
                         self.video_section(ui);
                         self.audio_section(ui);
@@ -354,21 +432,31 @@ impl App {
 
             ui.radio_value(&mut self.cfg.source, SourceKind::Region, "Region");
             ui.horizontal(|ui| {
+                let capturing = self.shot.is_some();
+                let label = if capturing {
+                    "Capturing\u{2026}"
+                } else {
+                    "Select area\u{2026}"
+                };
                 if ui
-                    .button("Select area\u{2026}")
+                    .add_enabled(!capturing, egui::Button::new(label))
                     .on_hover_text("Drag a rectangle on your primary display")
                     .clicked()
                 {
                     // Screenshot first: it is the overlay's backdrop, since a
                     // see-through window is not something the glow backend can
-                    // deliver on Windows. See region.rs.
-                    let shot = Monitor::primary()
-                        .map_err(|e| format!("No primary display: {e}"))
-                        .and_then(capture::screenshot);
-                    match shot {
-                        Ok(shot) => self.picker = Some(Picker::new(shot)),
-                        Err(problem) => self.status = Some(Status::Problem(problem)),
-                    }
+                    // deliver on Windows. See region.rs. Off the UI thread: the
+                    // underlying capture-session start has no timeout of its
+                    // own, so blocking here would freeze the window on a bad
+                    // driver day.
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let shot = Monitor::primary()
+                            .map_err(|e| format!("No primary display: {e}"))
+                            .and_then(capture::screenshot);
+                        let _ = tx.send(shot);
+                    });
+                    self.shot = Some(rx);
                 }
                 let region = self.cfg.region;
                 if region.is_empty() {
@@ -496,8 +584,14 @@ impl App {
 
     fn record_button(&mut self, ui: &mut egui::Ui) {
         let live = self.is_recording();
+        let busy = self.busy();
         let (text, fill) = if live {
             ("STOP", egui::Color32::from_rgb(0x4a, 0x4a, 0x4a))
+        } else if busy {
+            (
+                "SELECTING\u{2026}",
+                egui::Color32::from_rgb(0x4a, 0x4a, 0x4a),
+            )
         } else {
             ("RECORD", egui::Color32::from_rgb(0xc0, 0x39, 0x2b))
         };
@@ -511,7 +605,11 @@ impl App {
         .fill(fill)
         .corner_radius(6.0);
 
-        let resp = ui.add_sized([ui.available_width(), 46.0], button);
+        let resp = ui
+            .add_enabled_ui(live || !busy, |ui| {
+                ui.add_sized([ui.available_width(), 46.0], button)
+            })
+            .inner;
 
         // Painted, not typed: the default font has no glyph for U+25CF or
         // U+25A0 and renders them as tofu boxes.
@@ -527,7 +625,7 @@ impl App {
             painter.circle_filled(centre, 6.0, egui::Color32::WHITE);
         }
 
-        if resp.clicked() {
+        if resp.clicked() && !busy {
             if live {
                 self.stop();
             } else {
