@@ -75,7 +75,11 @@ impl Supported {
 /// reveals the true capture dimensions.
 struct Job {
     encoder: Shared<Option<VideoEncoder>>,
+    /// A bounded CPU copy used once at shutdown to hold the final visual frame
+    /// through a quiet tail where Windows delivers no more change events.
+    video_tail: Shared<Option<VideoTail>>,
     error: Shared<Option<String>>,
+    ended_at: Shared<Option<Instant>>,
     path: PathBuf,
     fps: u32,
     codec: Codec,
@@ -89,17 +93,20 @@ struct Job {
 
 struct Handler {
     job: Job,
-    /// Set on the first frame, so the video clock and the audio clock share an
-    /// origin.
-    started: Option<Instant>,
-    /// Frames handed to the encoder so far. Compared against wall clock to keep
-    /// the constant-rate output honest; see `encode`.
-    submitted: u64,
+    target_size: Option<(u32, u32)>,
 }
 
-/// Most frames a single arrival may be repeated into, so that recovering from a
-/// long stall cannot produce a burst of thousands of encoder submissions.
-const MAX_CATCHUP: u64 = 120;
+struct VideoTail {
+    pixels: Vec<u8>,
+    cached_timestamp: i64,
+    cached_at: Instant,
+    latest_submitted_timestamp: i64,
+    target_size: (u32, u32),
+}
+
+/// Four readbacks per second bounds the overhead while keeping a shutdown tail
+/// visually close to the last frame even for a large window or display.
+const VIDEO_TAIL_REFRESH: Duration = Duration::from_millis(250);
 
 impl GraphicsCaptureApiHandler for Handler {
     type Flags = Job;
@@ -108,8 +115,7 @@ impl GraphicsCaptureApiHandler for Handler {
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         Ok(Self {
             job: ctx.flags,
-            started: None,
-            submitted: 0,
+            target_size: None,
         })
     }
 
@@ -120,6 +126,7 @@ impl GraphicsCaptureApiHandler for Handler {
     ) -> Result<(), Self::Error> {
         if let Err(message) = self.encode(frame) {
             *lock(&self.job.error) = Some(message);
+            self.mark_ended();
             control.stop();
         }
         // Errors are reported through the shared slot rather than returned, so
@@ -130,11 +137,19 @@ impl GraphicsCaptureApiHandler for Handler {
     /// Fires when the captured window or display goes away. The recording is
     /// over, but the file still needs finalising, which `Recorder::stop` does.
     fn on_closed(&mut self) -> Result<(), Self::Error> {
+        self.mark_ended();
         Ok(())
     }
 }
 
 impl Handler {
+    fn mark_ended(&self) {
+        let mut ended_at = lock(&self.job.ended_at);
+        if ended_at.is_none() {
+            *ended_at = Some(Instant::now());
+        }
+    }
+
     fn encode(&mut self, frame: &mut Frame) -> Result<(), String> {
         // A region shrinks the output to the crop; everything else records the
         // source at its own size.
@@ -146,11 +161,14 @@ impl Handler {
                     .ok_or_else(|| "The selected region is outside the display.".to_owned())
             })
             .transpose()?;
-        let (width, height) = region.map_or((frame.width(), frame.height()), |r| (r.w, r.h));
+        let current_size = region.map_or((frame.width(), frame.height()), |r| (r.w, r.h));
+        let target_size = *self
+            .target_size
+            .get_or_insert((current_size.0 & !1, current_size.1 & !1));
 
         let mut guard = lock(&self.job.encoder);
         if guard.is_none() {
-            *guard = Some(build_encoder(&self.job, width, height)?);
+            *guard = Some(build_encoder(&self.job, target_size.0, target_size.1)?);
         }
         let Some(encoder) = guard.as_mut() else {
             return Err("The encoder disappeared mid-recording.".to_owned());
@@ -171,60 +189,138 @@ impl Handler {
                 .map_err(|e| format!("Recording stopped: {e}"))?;
         }
 
-        // The encoder writes a strictly constant frame rate: it stamps whatever
-        // it is handed at 1/fps intervals and ignores the timestamps we pass.
-        // The Graphics Capture API, meanwhile, only delivers a frame when
-        // something changes. Left alone, a quiet ten seconds would become three
-        // seconds of fast-forward with the audio sliding out of sync.
-        //
-        // So pace against the clock instead: repeat the newest frame to fill
-        // any slots that have gone by, and drop it when frames arrive faster
-        // than the target rate. Repeats are GPU-side blits, not readbacks.
-        let started = *self.started.get_or_insert_with(Instant::now);
-        let elapsed = started.elapsed().as_secs_f64();
-        let slots_due = (elapsed * f64::from(self.job.fps)).ceil() as u64 + 1;
-        let repeats = slots_due.saturating_sub(self.submitted).min(MAX_CATCHUP);
-        if repeats == 0 {
+        let timestamp = frame
+            .timestamp()
+            .map_err(|e| format!("Could not timestamp the frame: {e}"))?
+            .Duration;
+
+        // Preserve the capture timestamp on both encoder paths. In particular,
+        // raw region buffers must not all be stamped zero: the encoder queues
+        // owned copies on an unbounded channel, and Windows stops consuming a
+        // stream whose timestamps never advance.
+        let cropped = region
+            .map(|r| frame_buffer_bottom_up(frame, r, target_size))
+            .transpose()?;
+        self.refresh_video_tail(frame, cropped.as_deref(), timestamp, target_size)?;
+        let sent = match &cropped {
+            Some(bytes) => encoder.send_frame_buffer(bytes, timestamp),
+            None => encoder.send_frame(frame),
+        };
+        sent.map_err(|e| format!("Recording stopped: {e}"))?;
+        self.mark_video_submitted(timestamp);
+        Ok(())
+    }
+
+    fn refresh_video_tail(
+        &self,
+        frame: &mut Frame,
+        cropped: Option<&[u8]>,
+        timestamp: i64,
+        target_size: (u32, u32),
+    ) -> Result<(), String> {
+        let cached_at = Instant::now();
+        let (refresh, latest_submitted_timestamp) = {
+            let tail = lock(&self.job.video_tail);
+            (
+                tail.as_ref()
+                    .is_none_or(|tail| tail.cached_at.elapsed() >= VIDEO_TAIL_REFRESH),
+                tail.as_ref()
+                    .map_or(i64::MIN, |tail| tail.latest_submitted_timestamp),
+            )
+        };
+        if !refresh {
             return Ok(());
         }
-        self.submitted += repeats;
 
-        // Crop once, then submit that same buffer for every slot it covers.
-        let cropped = region.map(|r| crop_bottom_up(frame, r)).transpose()?;
-        for _ in 0..repeats {
-            match &cropped {
-                Some(bytes) => encoder.send_frame_buffer(bytes, 0),
-                None => encoder.send_frame(frame),
-            }
-            .map_err(|e| format!("Recording stopped: {e}"))?;
-        }
+        let pixels = match cropped {
+            Some(bytes) => bytes.to_vec(),
+            None => frame_buffer_bottom_up(
+                frame,
+                Region {
+                    x: 0,
+                    y: 0,
+                    w: frame.width(),
+                    h: frame.height(),
+                },
+                target_size,
+            )?,
+        };
+        *lock(&self.job.video_tail) = Some(VideoTail {
+            pixels,
+            cached_timestamp: timestamp,
+            cached_at,
+            latest_submitted_timestamp,
+            target_size,
+        });
         Ok(())
+    }
+
+    fn mark_video_submitted(&self, timestamp: i64) {
+        if let Some(tail) = lock(&self.job.video_tail).as_mut() {
+            tail.latest_submitted_timestamp = tail.latest_submitted_timestamp.max(timestamp);
+        }
     }
 }
 
-/// Copy `region` out of the frame, bottom row first.
+/// Copy `region` into an exact-size bottom-up BGRA buffer.
 ///
-/// `send_frame_buffer` hands the bytes to Windows as a bottom-up BGRA bitmap
-/// while the captured texture is top-down, so the rows are emitted in reverse.
-/// Reading row by row also drops the texture's row padding for free, which is
-/// why `as_nopadding_buffer` is not needed here.
-fn crop_bottom_up(frame: &mut Frame, region: Region) -> Result<Vec<u8>, String> {
+/// The encoder size is fixed by the first frame, while a captured window may
+/// resize later. Copy the overlap into the top-left and leave any right/bottom
+/// remainder black, matching the encoder's DirectX padding path.
+fn frame_buffer_bottom_up(
+    frame: &mut Frame,
+    region: Region,
+    target_size: (u32, u32),
+) -> Result<Vec<u8>, String> {
+    let (target_width, target_height) = target_size;
+    let copy_width = region.w.min(target_width);
+    let copy_height = region.h.min(target_height);
     let mut buffer = frame
-        .buffer_crop(region.x, region.y, region.x + region.w, region.y + region.h)
+        .buffer_crop(
+            region.x,
+            region.y,
+            region.x + copy_width,
+            region.y + copy_height,
+        )
         .map_err(|e| format!("Could not crop the frame: {e}"))?;
 
     let pitch = buffer.row_pitch() as usize;
-    let height = buffer.height() as usize;
-    let row_bytes = buffer.width() as usize * 4;
     let raw = buffer.as_raw_buffer();
+    pack_bottom_up(
+        raw,
+        pitch,
+        (copy_width as usize, copy_height as usize),
+        (target_width as usize, target_height as usize),
+    )
+}
 
-    let mut out = Vec::with_capacity(row_bytes * height);
-    for row in (0..height).rev() {
-        let start = row * pitch;
-        let Some(bytes) = raw.get(start..start + row_bytes) else {
+fn pack_bottom_up(
+    raw: &[u8],
+    pitch: usize,
+    copy_size: (usize, usize),
+    target_size: (usize, usize),
+) -> Result<Vec<u8>, String> {
+    let (copy_width, copy_height) = copy_size;
+    let (target_width, target_height) = target_size;
+    let copy_row_bytes = copy_width * 4;
+    let target_row_bytes = target_width * 4;
+    let output_len = target_row_bytes
+        .checked_mul(target_height)
+        .ok_or_else(|| "The capture dimensions are too large.".to_owned())?;
+
+    let mut out = vec![0; output_len];
+    for row in 0..copy_height {
+        let source_start = row * pitch;
+        let Some(bytes) = raw.get(source_start..source_start + copy_row_bytes) else {
             return Err("Frame buffer was shorter than its own dimensions.".to_owned());
         };
-        out.extend_from_slice(bytes);
+        let destination_row = target_height - 1 - row;
+        let destination_start = destination_row * target_row_bytes;
+        let Some(destination) = out.get_mut(destination_start..destination_start + copy_row_bytes)
+        else {
+            return Err("The padded frame exceeded its target dimensions.".to_owned());
+        };
+        destination.copy_from_slice(bytes);
     }
     Ok(out)
 }
@@ -363,11 +459,22 @@ pub fn screenshot(monitor: Monitor) -> Result<Screenshot, String> {
 
     // The display always has at least one frame to give; a long silence means
     // capture is broken, not busy.
-    let shot = rx
-        .recv_timeout(Duration::from_secs(3))
-        .map_err(|_| "The display produced no frame.".to_owned())?;
-    let _ = control.stop();
-    shot
+    let shot = rx.recv_timeout(Duration::from_secs(3)).ok();
+    // CaptureControl has no Drop implementation. Stop on both success and
+    // timeout or the temporary screenshot thread/session is detached forever.
+    let stopped = control
+        .stop()
+        .map_err(|e| format!("Could not stop the screenshot capture: {e}"));
+
+    match shot {
+        // A frame in hand is the answer; a failure to shut the session down
+        // afterwards is not something to throw a good screenshot away over.
+        Some(shot) => shot,
+        // No frame: whatever went wrong stopping explains more than a timeout.
+        None => Err(stopped
+            .err()
+            .unwrap_or_else(|| "The display produced no frame.".to_owned())),
+    }
 }
 
 // -- recorder ----------------------------------------------------------------
@@ -375,8 +482,11 @@ pub fn screenshot(monitor: Monitor) -> Result<Screenshot, String> {
 pub struct Recorder {
     control: Option<CaptureControl<Handler, String>>,
     encoder: Shared<Option<VideoEncoder>>,
+    video_tail: Shared<Option<VideoTail>>,
     audio: Shared<Option<Audio>>,
     error: Shared<Option<String>>,
+    ended_at: Shared<Option<Instant>>,
+    fps: u32,
     pub path: PathBuf,
     started: Instant,
 }
@@ -404,10 +514,14 @@ impl Recorder {
         let audio = Arc::new(Mutex::new(Audio::start(cfg.system_audio, cfg.microphone)?));
 
         let encoder: Shared<Option<VideoEncoder>> = Arc::new(Mutex::new(None));
+        let video_tail: Shared<Option<VideoTail>> = Arc::new(Mutex::new(None));
         let error: Shared<Option<String>> = Arc::new(Mutex::new(None));
+        let ended_at: Shared<Option<Instant>> = Arc::new(Mutex::new(None));
         let job = Job {
             encoder: Arc::clone(&encoder),
+            video_tail: Arc::clone(&video_tail),
             error: Arc::clone(&error),
+            ended_at: Arc::clone(&ended_at),
             path: path.clone(),
             fps: cfg.fps,
             codec: cfg.codec,
@@ -427,8 +541,11 @@ impl Recorder {
         Ok(Self {
             control: Some(control),
             encoder,
+            video_tail,
             audio,
             error,
+            ended_at,
+            fps: cfg.fps,
             path,
             started: Instant::now(),
         })
@@ -466,6 +583,9 @@ impl Recorder {
     /// Backstop for the app being closed mid-recording. Without this the file
     /// on disk would be unplayable.
     fn finalize(&mut self) -> Result<PathBuf, String> {
+        // This is the user's stop point. Joining capture/encoder threads below
+        // must not make the media timeline longer than the requested take.
+        let requested_stop = Instant::now();
         if let Some(control) = self.control.take() {
             control
                 .stop()
@@ -474,6 +594,19 @@ impl Recorder {
         // Only now that the capture thread has joined is it safe to take the
         // encoder and the audio out from under it.
         let mut encoder = lock(&self.encoder).take();
+        let stopped_at = lock(&self.ended_at)
+            .take()
+            .map_or(requested_stop, |ended_at| ended_at.min(requested_stop));
+
+        // WGC is change-driven and can stop delivering frames for a static
+        // window. Hold its last visual frame until the real stop time with one
+        // timestamped sample; unlike the old repeat loop this is bounded to a
+        // single buffer and cannot outrun the encoder queue.
+        let video_tail = lock(&self.video_tail).take();
+        let tail_result = match (encoder.as_mut(), video_tail.as_ref()) {
+            (Some(enc), Some(tail)) => append_video_tail(enc, tail, stopped_at, self.fps),
+            _ => Ok(()),
+        };
 
         // The encoder's own shutdown swallows roughly the last half second of
         // audio: `finish` does not fully flush its transcode pipeline. Send the
@@ -493,8 +626,12 @@ impl Recorder {
         let finished = encoder
             .ok_or_else(|| "No frames were captured.".to_owned())
             .and_then(|e| {
-                e.finish()
-                    .map_err(|e| format!("Could not finish the file: {e}"))
+                // Finish even when the tail sample failed, so the caller gets a
+                // playable partial file alongside the useful error message.
+                let finish = e
+                    .finish()
+                    .map_err(|e| format!("Could not finish the file: {e}"));
+                tail_result.and(finish)
             });
 
         match (captured, finished) {
@@ -502,6 +639,47 @@ impl Recorder {
             (None, Ok(())) => Ok(self.path.clone()),
         }
     }
+}
+
+fn append_video_tail(
+    encoder: &mut VideoEncoder,
+    tail: &VideoTail,
+    stopped_at: Instant,
+    fps: u32,
+) -> Result<(), String> {
+    let expected_len = (tail.target_size.0 as usize)
+        .checked_mul(tail.target_size.1 as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "The cached frame dimensions are too large.".to_owned())?;
+    if tail.pixels.len() != expected_len {
+        return Err("The cached final frame has the wrong dimensions.".to_owned());
+    }
+    let Some(gap) = stopped_at.checked_duration_since(tail.cached_at) else {
+        return Ok(());
+    };
+    let Some(timestamp) = tail_timestamp(
+        tail.cached_timestamp,
+        gap,
+        tail.latest_submitted_timestamp,
+        fps,
+    ) else {
+        return Ok(());
+    };
+    encoder
+        .send_frame_buffer(&tail.pixels, timestamp)
+        .map_err(|e| format!("Could not extend the final video frame: {e}"))
+}
+
+fn tail_timestamp(
+    cached_timestamp: i64,
+    gap: Duration,
+    latest_submitted_timestamp: i64,
+    fps: u32,
+) -> Option<i64> {
+    let ticks = i64::try_from(gap.as_nanos() / 100).unwrap_or(i64::MAX);
+    let candidate = cached_timestamp.saturating_add(ticks);
+    let frame_ticks = 10_000_000_i64 / i64::from(fps.max(1));
+    (candidate > latest_submitted_timestamp.saturating_add(frame_ticks)).then_some(candidate)
 }
 
 impl Drop for Recorder {
@@ -532,9 +710,9 @@ where
         (true, false) => DrawBorderSettings::WithoutBorder,
     };
     // A frame rate *ceiling*: it stops a 165 Hz display flooding a 30 fps
-    // recording. There is no matching floor, which is why `Handler::encode`
-    // paces the output against the clock instead. Losing the ceiling on an older
-    // build costs CPU, not correctness: `encode` drops the surplus frames anyway.
+    // recording. There is no matching floor; the single shutdown tail sample
+    // above handles a source that stops changing. Losing this ceiling on an
+    // older Windows build costs CPU, not correctness.
     let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
         MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(
             1.0 / f64::from(cfg.fps.max(1)),
@@ -605,6 +783,76 @@ mod tests {
             "no moov atom: the file was never finalised ({} bytes)",
             bytes.len()
         );
+        let duration = movie_duration(bytes).expect("MP4 has a movie-header duration");
+        assert!(
+            duration >= Duration::from_secs(1),
+            "recording has a zero/short duration: {duration:?}"
+        );
+    }
+
+    /// Duration from the MP4 `mvhd` box. Merely finding `moov` is insufficient:
+    /// the old region path produced a finalised-looking but zero-duration file.
+    fn movie_duration(bytes: &[u8]) -> Option<Duration> {
+        let type_offset = bytes.windows(4).position(|window| window == b"mvhd")?;
+        let payload = bytes.get(type_offset + 4..)?;
+        let version = *payload.first()?;
+        let (timescale, duration) = match version {
+            0 => (
+                u64::from(read_u32(payload, 12)?),
+                u64::from(read_u32(payload, 16)?),
+            ),
+            1 => (u64::from(read_u32(payload, 20)?), read_u64(payload, 24)?),
+            _ => return None,
+        };
+        if timescale == 0 {
+            return None;
+        }
+        Some(Duration::from_secs_f64(duration as f64 / timescale as f64))
+    }
+
+    fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(
+            bytes.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    }
+
+    fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+        Some(u64::from_be_bytes(
+            bytes.get(offset..offset + 8)?.try_into().ok()?,
+        ))
+    }
+
+    #[test]
+    fn video_tail_uses_the_capture_clocks_100ns_units() {
+        assert_eq!(
+            tail_timestamp(123, Duration::from_millis(10), 123, 30),
+            None,
+            "a sub-frame gap needs no duplicate sample"
+        );
+        assert_eq!(
+            tail_timestamp(123, Duration::from_secs(2), 123, 30),
+            Some(20_000_123)
+        );
+        assert_eq!(
+            tail_timestamp(123, Duration::from_secs(2), 20_000_000, 30),
+            None,
+            "a late submitted frame must keep the tail monotonic"
+        );
+    }
+
+    #[test]
+    fn raw_tail_is_bottom_up_and_padded_on_the_right_and_bottom() {
+        // Two BGRA pixels per source row plus four bytes of GPU row padding.
+        let raw = [
+            1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16, 99, 99, 99, 99,
+        ];
+        let packed = pack_bottom_up(&raw, 12, (2, 2), (4, 4)).expect("packing succeeds");
+        let mut expected = vec![0; 4 * 4 * 4];
+        // Bottom-up rows 0 and 1 are the black bottom padding. Source row 1
+        // then row 0 occupy the left half of the remaining rows.
+        expected[32..40].copy_from_slice(&raw[12..20]);
+        expected[48..56].copy_from_slice(&raw[0..8]);
+        assert_eq!(packed, expected);
     }
 
     #[test]

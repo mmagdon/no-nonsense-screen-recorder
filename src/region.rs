@@ -11,6 +11,8 @@
 //! combination hangs the app outright (emilk/egui#4091). A screenshot needs
 //! neither, and it is what the Snipping Tool does too.
 
+use std::time::{Duration, Instant};
+
 use eframe::egui;
 
 use crate::capture::Screenshot;
@@ -24,7 +26,13 @@ pub struct Picker {
     anchor: Option<egui::Pos2>,
     shot: Screenshot,
     texture: Option<egui::TextureHandle>,
+    entered: Option<Instant>,
 }
+
+/// How long to wait for Windows to report the root window fullscreen before
+/// giving up on the pick. `SetMonitor` is a no-op if the monitor list changed
+/// since startup, and a picker that never arrives must not strand the form.
+const ENTRY_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl std::fmt::Debug for Picker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -54,46 +62,53 @@ impl Picker {
             anchor: None,
             shot,
             texture: None,
+            entered: None,
         }
     }
 
-    /// Draws the overlay and reports progress. Call every frame while a pick is
-    /// in flight; stop calling it once anything but `Picking` comes back.
-    pub fn show(&mut self, ctx: &egui::Context) -> Pick {
-        let mut outcome = Pick::Picking;
+    /// Temporarily turns the root window into the fullscreen picker and reports
+    /// progress. Reusing the root avoids the `glow` backend's fragile OpenGL
+    /// context switch between an immediate child viewport and its parent.
+    pub fn show(&mut self, ctx: &egui::Context, primary_monitor: usize) -> Pick {
+        let entered = *self.entered.get_or_insert_with(|| {
+            for command in entry_commands(primary_monitor) {
+                ctx.send_viewport_cmd(command);
+            }
+            ctx.request_repaint();
+            Instant::now()
+        });
 
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("nnsr-region"),
-            egui::ViewportBuilder::default()
-                .with_title("Select a region")
-                .with_position([0.0, 0.0])
-                .with_fullscreen(true)
-                .with_decorations(false)
-                .with_taskbar(false)
-                .with_always_on_top(),
-            |ctx, _class| {
-                outcome = self.paint(ctx);
-            },
-        );
-
-        outcome
+        self.paint(ctx, entered)
     }
 
-    fn paint(&mut self, ctx: &egui::Context) -> Pick {
+    fn paint(&mut self, ctx: &egui::Context, entered: Instant) -> Pick {
         ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
 
-        let (screen, escape, pressed, released, cursor) = ctx.input(|i| {
+        let (screen, fullscreen, cancel, pressed, released, cursor) = ctx.input(|i| {
             (
                 i.viewport_rect(),
-                i.key_pressed(egui::Key::Escape),
+                i.viewport().fullscreen == Some(true),
+                i.key_pressed(egui::Key::Escape) || i.viewport().close_requested(),
                 i.pointer.primary_pressed(),
                 i.pointer.primary_released(),
                 i.pointer.latest_pos(),
             )
         });
 
-        if escape {
+        if cancel {
+            Self::dismiss(ctx);
             return Pick::Cancelled;
+        }
+        if !fullscreen {
+            if entered.elapsed() > ENTRY_TIMEOUT {
+                Self::dismiss(ctx);
+                return Pick::Cancelled;
+            }
+            // Window commands are asynchronous. Ignore a click made during the
+            // transition instead of mapping a window-sized drag onto the full
+            // monitor screenshot.
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return Pick::Picking;
         }
         if pressed {
             self.anchor = cursor;
@@ -153,6 +168,7 @@ impl Picker {
         );
 
         if released {
+            Self::dismiss(ctx);
             if region.w >= MIN_SIDE && region.h >= MIN_SIDE {
                 return Pick::Chosen(region);
             }
@@ -160,6 +176,36 @@ impl Picker {
         }
         Pick::Picking
     }
+
+    fn dismiss(ctx: &egui::Context) {
+        for command in dismissal_commands() {
+            ctx.send_viewport_cmd(command);
+        }
+    }
+}
+
+fn entry_commands(primary_monitor: usize) -> [egui::ViewportCommand; 5] {
+    [
+        egui::ViewportCommand::Title("Select a region".to_owned()),
+        egui::ViewportCommand::Decorations(false),
+        egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop),
+        // This enters borderless fullscreen on the exact display. Winit saves
+        // and restores the original window placement around the change.
+        egui::ViewportCommand::SetMonitor(primary_monitor),
+        egui::ViewportCommand::Focus,
+    ]
+}
+
+fn dismissal_commands() -> [egui::ViewportCommand; 6] {
+    [
+        // A native close while picking cancels the picker, not the application.
+        egui::ViewportCommand::CancelClose,
+        egui::ViewportCommand::Fullscreen(false),
+        egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal),
+        egui::ViewportCommand::Decorations(true),
+        egui::ViewportCommand::Title("NNSR".to_owned()),
+        egui::ViewportCommand::Focus,
+    ]
 }
 
 /// Where `selection` sits within `screen`, as 0..=1 texture coordinates.
@@ -251,5 +297,28 @@ mod tests {
         let picker = Picker::new(shot);
         // B and R swapped, alpha pinned to 255.
         assert_eq!(picker.shot.bgra, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn root_viewport_enters_fullscreen_on_the_primary_monitor() {
+        assert_eq!(
+            entry_commands(2),
+            [
+                egui::ViewportCommand::Title("Select a region".to_owned()),
+                egui::ViewportCommand::Decorations(false),
+                egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop),
+                egui::ViewportCommand::SetMonitor(2),
+                egui::ViewportCommand::Focus,
+            ]
+        );
+    }
+
+    #[test]
+    fn dismissal_restores_the_root_instead_of_closing_it() {
+        let commands = dismissal_commands();
+
+        assert_eq!(commands.first(), Some(&egui::ViewportCommand::CancelClose));
+        assert!(commands.contains(&egui::ViewportCommand::Fullscreen(false)));
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
     }
 }
