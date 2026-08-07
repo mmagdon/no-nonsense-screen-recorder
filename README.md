@@ -92,16 +92,13 @@ Settings are stored at `%APPDATA%\NNSR\config.json`.
 
 ## Frame rate gotchas
 
-This is the part I am still learning and grasping myself. My understanding is Windows
-only hands over a frame when something on screen actually changes, but
-the encoder writes a strictly constant frame rate. Left alone, that combination
-turns a quiet ten seconds into three seconds of fast-forward and the
-audio goes out of sync. So NNSR paces the output against the clock instead. It
-repeats the most recent frame to fill any gap and drops frames that arrive
-faster than your chosen rate. A recording's length always matches the time you
-spent recording it, and the frame rate you pick is an upper bound on how much
-motion gets captured rather than a promise. I don't know how other screen
-recorders, or Windows's own Snipping Tool, get around this.
+Windows can stop handing over frames when a window has nothing new to draw.
+NNSR preserves the capture timestamps it does receive and, when a recording
+ends on a quiet stretch, holds the most recent frame through the actual stop
+time with one bounded final sample. That keeps the recording length honest
+without building an unbounded queue of duplicate frames. The frame rate you
+pick remains a ceiling on captured motion rather than a promise that a static
+source will generate that many distinct frames.
 
 ## Testing
 
@@ -121,9 +118,9 @@ need an interactive desktop session and take a few seconds each:
 cargo test -- --ignored --nocapture
 ```
 
-They check that the MP4 is finalised with a `moov` atom, that an audio track
-really made it into the container, and that a cropped region comes out the
-right way up.
+They check that a screenshot succeeds, that the MP4 is finalised with a `moov`
+atom and a real duration, that an audio track made it into the container, and
+that a cropped region comes out the right way up.
 
 There is no CI. `clippy` runs at `pedantic` with `unwrap`, `expect` and `panic`
 denied outside tests, run locally before a commit rather than by a robot.
