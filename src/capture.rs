@@ -586,13 +586,19 @@ impl Recorder {
         // This is the user's stop point. Joining capture/encoder threads below
         // must not make the media timeline longer than the requested take.
         let requested_stop = Instant::now();
-        if let Some(control) = self.control.take() {
+        // Reported at the end, never returned here: an early return would skip
+        // `finish()` and leave exactly the unplayable file this module is
+        // arranged to prevent. Taking the encoder from a thread that did not
+        // stop is safe — the slot is behind a mutex, and a handler that finds
+        // it empty says so rather than touching it.
+        let stop_failure = self.control.take().and_then(|control| {
             control
                 .stop()
-                .map_err(|e| format!("Capture did not stop: {e}"))?;
-        }
-        // Only now that the capture thread has joined is it safe to take the
-        // encoder and the audio out from under it.
+                .err()
+                .map(|e| format!("Capture did not stop: {e}"))
+        });
+        // The capture thread has joined (or been given up on); take the encoder
+        // and the audio out from under it.
         let mut encoder = lock(&self.encoder).take();
         let stopped_at = lock(&self.ended_at)
             .take()
@@ -620,8 +626,6 @@ impl Recorder {
             let _ = enc.send_audio_buffer(&tail, 0);
         }
 
-        // A capture error is the more useful thing to report, so it wins over a
-        // finalisation error, but the file gets finalised either way.
         let captured = lock(&self.error).take();
         let finished = encoder
             .ok_or_else(|| "No frames were captured.".to_owned())
@@ -634,10 +638,21 @@ impl Recorder {
                 tail_result.and(finish)
             });
 
-        match (captured, finished) {
-            (Some(problem), _) | (None, Err(problem)) => Err(problem),
-            (None, Ok(())) => Ok(self.path.clone()),
-        }
+        stop_outcome(captured, stop_failure, finished).map(|()| self.path.clone())
+    }
+}
+
+/// Which of the stop path's errors to report. A capture error explains more
+/// than a failed stop, which explains more than whatever finalisation then made
+/// of the mess. The file gets finalised whichever one wins.
+fn stop_outcome(
+    captured: Option<String>,
+    stop_failure: Option<String>,
+    finished: Result<(), String>,
+) -> Result<(), String> {
+    match (captured.or(stop_failure), finished) {
+        (Some(problem), _) | (None, Err(problem)) => Err(problem),
+        (None, Ok(())) => Ok(()),
     }
 }
 
@@ -838,6 +853,20 @@ mod tests {
             None,
             "a late submitted frame must keep the tail monotonic"
         );
+    }
+
+    #[test]
+    fn a_failed_stop_is_reported_but_never_hides_a_capture_error() {
+        let stop = || Some("Capture did not stop: hung".to_owned());
+        let finish = || Err("Could not finish the file: full disk".to_owned());
+        assert_eq!(
+            stop_outcome(Some("Recording stopped: gpu".to_owned()), stop(), finish()),
+            Err("Recording stopped: gpu".to_owned())
+        );
+        assert_eq!(stop_outcome(None, stop(), Ok(())), Err(stop().unwrap()));
+        assert_eq!(stop_outcome(None, stop(), finish()), Err(stop().unwrap()));
+        assert_eq!(stop_outcome(None, None, finish()), finish());
+        assert_eq!(stop_outcome(None, None, Ok(())), Ok(()));
     }
 
     #[test]
